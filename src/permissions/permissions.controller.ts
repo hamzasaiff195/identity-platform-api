@@ -124,8 +124,7 @@ export class PermissionsController {
     description: 'A permission with the same slug already exists.',
   })
   async create(@Req() req: any, @Body() dto: CreatePermissionDto) {
-    const actorId = (req.user as any).sub;
-
+    const actorId = req.user.userId;
     return this.permissionsService.create(actorId, dto);
   }
 
@@ -168,8 +167,7 @@ export class PermissionsController {
     @Param('id') id: string,
     @Body() dto: UpdatePermissionDto,
   ) {
-    const actorId = (req.user as any).sub;
-
+    const actorId = req.user.userId;
     return this.permissionsService.update(actorId, id, dto);
   }
 
@@ -203,8 +201,7 @@ export class PermissionsController {
     description: 'Permission not found.',
   })
   async remove(@Req() req: any, @Param('id') id: string) {
-    const actorId = (req.user as any).sub;
-
+    const actorId = req.user.userId;
     return this.permissionsService.remove(actorId, id);
   }
 }

@@ -68,7 +68,7 @@ export class RolesController {
     @Param('tenantId') tenantId: string,
     @Body() dto: CreateRoleDto,
   ) {
-    return this.rolesService.createTenantRole(req.user.id, tenantId, dto);
+    return this.rolesService.createTenantRole(req.user.userId, tenantId, dto);
   }
 
   // ============================================================
@@ -94,7 +94,7 @@ export class RolesController {
     description: 'Missing tenant.role.read permission.',
   })
   async findAllForTenant(@Req() req: any, @Param('tenantId') tenantId: string) {
-    return this.rolesService.findAllForTenant(req.user.id, tenantId);
+    return this.rolesService.findAllForTenant(req.user.userId, tenantId);
   }
 
   // ============================================================
@@ -117,7 +117,7 @@ export class RolesController {
     description: 'Only Super Admin can access system roles.',
   })
   async findAllSystemRoles(@Req() req: any) {
-    return this.rolesService.findAllSystemRoles(req.user.id);
+    return this.rolesService.findAllSystemRoles(req.user.userId);
   }
 
   // ============================================================
@@ -147,7 +147,7 @@ export class RolesController {
     description: 'Role not found.',
   })
   async findOne(@Req() req: any, @Param('roleId') roleId: string) {
-    return this.rolesService.findOne(req.user.id, roleId);
+    return this.rolesService.findOne(req.user.userId, roleId);
   }
 
   // ============================================================
@@ -184,7 +184,7 @@ export class RolesController {
     @Param('roleId') roleId: string,
     @Body() dto: UpdateRoleDto,
   ) {
-    return this.rolesService.update(req.user.id, roleId, dto);
+    return this.rolesService.update(req.user.userId, roleId, dto);
   }
 
   // ============================================================
@@ -217,7 +217,7 @@ export class RolesController {
     description: 'Role not found.',
   })
   async remove(@Req() req: any, @Param('roleId') roleId: string) {
-    return this.rolesService.remove(req.user.id, roleId);
+    return this.rolesService.remove(req.user.userId, roleId);
   }
 
   // ============================================================
@@ -263,7 +263,7 @@ export class RolesController {
     @Param('roleId') roleId: string,
   ) {
     return this.rolesService.assignTenantRole(
-      req.user.id,
+      req.user.userId,
       tenantId,
       userId,
       roleId,
@@ -314,7 +314,7 @@ export class RolesController {
     @Param('roleId') roleId: string,
   ) {
     return this.rolesService.removeTenantRole(
-      req.user.id,
+      req.user.userId,
       tenantId,
       userId,
       roleId,
@@ -356,7 +356,7 @@ export class RolesController {
     @Param('userId') userId: string,
   ) {
     return this.rolesService.findTenantMemberRoles(
-      req.user.id,
+      req.user.userId,
       tenantId,
       userId,
     );
@@ -398,7 +398,7 @@ export class RolesController {
     @Param('userId') userId: string,
   ) {
     return this.rolesService.findTenantMemberPermissions(
-      req.user.id,
+      req.user.userId,
       tenantId,
       userId,
     );
@@ -430,7 +430,7 @@ export class RolesController {
     description: 'Role not found.',
   })
   async findRolePermissions(@Req() req: any, @Param('roleId') roleId: string) {
-    return this.rolesService.findRolePermissions(req.user.id, roleId);
+    return this.rolesService.findRolePermissions(req.user.userId, roleId);
   }
 
   // ============================================================
@@ -472,7 +472,7 @@ export class RolesController {
     @Param('permissionId') permissionId: string,
   ) {
     return this.rolesService.assignPermissionToRole(
-      req.user.id,
+      req.user.userId,
       roleId,
       permissionId,
     );
@@ -513,7 +513,7 @@ export class RolesController {
     @Param('permissionId') permissionId: string,
   ) {
     return this.rolesService.removePermissionFromRole(
-      req.user.id,
+      req.user.userId,
       roleId,
       permissionId,
     );

@@ -579,13 +579,16 @@ export class RolesService {
   // ============================================================
   // ASSIGN TENANT ROLE
   // ============================================================
-
   async assignTenantRole(
     requestingUserId: string,
     tenantId: string,
     userId: string,
     roleId: string,
   ) {
+    // ----------------------------------------------------------
+    // AUTHORIZATION
+    // ----------------------------------------------------------
+
     await this.requireTenantPermission(
       requestingUserId,
       tenantId,
@@ -602,11 +605,15 @@ export class RolesService {
         userId,
         isActive: true,
         removedAt: null,
-
         tenant: {
           isActive: true,
           isDeleted: false,
         },
+      },
+      select: {
+        id: true,
+        tenantId: true,
+        userId: true,
       },
     });
 
@@ -628,6 +635,13 @@ export class RolesService {
         isActive: true,
         isDeleted: false,
       },
+      select: {
+        id: true,
+        tenantId: true,
+        scope: true,
+        name: true,
+        slug: true,
+      },
     });
 
     if (!role) {
@@ -642,12 +656,17 @@ export class RolesService {
       where: {
         tenantMemberId_roleId: {
           tenantMemberId: targetMembership.id,
-          roleId,
+          roleId: role.id,
         },
+      },
+      select: {
+        id: true,
+        isActive: true,
+        removedAt: true,
       },
     });
 
-    if (existingAssignment?.isActive) {
+    if (existingAssignment?.isActive && !existingAssignment.removedAt) {
       throw new ConflictException('User already has this role');
     }
 
@@ -659,14 +678,16 @@ export class RolesService {
       where: {
         tenantMemberId_roleId: {
           tenantMemberId: targetMembership.id,
-          roleId,
+          roleId: role.id,
         },
       },
 
       create: {
         tenantMemberId: targetMembership.id,
-        roleId,
+        roleId: role.id,
         assignedBy: requestingUserId,
+        isActive: true,
+        assignedAt: new Date(),
       },
 
       update: {
@@ -691,7 +712,6 @@ export class RolesService {
       action: AuditAction.ROLE_ASSIGNED,
       resource: AuditResource.USER,
       resourceId: userId,
-
       metadata: {
         roleId: role.id,
         roleName: role.name,
@@ -699,6 +719,10 @@ export class RolesService {
         assignmentId: assignment.id,
       },
     });
+
+    // ----------------------------------------------------------
+    // RESPONSE
+    // ----------------------------------------------------------
 
     return {
       message: 'Tenant role assigned successfully',
@@ -716,6 +740,10 @@ export class RolesService {
     userId: string,
     roleId: string,
   ) {
+    // ----------------------------------------------------------
+    // AUTHORIZATION
+    // ----------------------------------------------------------
+
     await this.requireTenantPermission(
       requestingUserId,
       tenantId,
@@ -732,6 +760,15 @@ export class RolesService {
         userId,
         isActive: true,
         removedAt: null,
+        tenant: {
+          isActive: true,
+          isDeleted: false,
+        },
+      },
+      select: {
+        id: true,
+        tenantId: true,
+        userId: true,
       },
     });
 
@@ -752,6 +789,13 @@ export class RolesService {
         scope: 'TENANT',
         isActive: true,
         isDeleted: false,
+      },
+      select: {
+        id: true,
+        tenantId: true,
+        scope: true,
+        name: true,
+        slug: true,
       },
     });
 
@@ -775,12 +819,17 @@ export class RolesService {
       where: {
         tenantMemberId_roleId: {
           tenantMemberId: targetMembership.id,
-          roleId,
+          roleId: role.id,
         },
+      },
+      select: {
+        id: true,
+        isActive: true,
+        removedAt: true,
       },
     });
 
-    if (!assignment || !assignment.isActive) {
+    if (!assignment || !assignment.isActive || assignment.removedAt) {
       throw new NotFoundException('User does not have this role');
     }
 
@@ -788,14 +837,15 @@ export class RolesService {
     // SOFT REMOVE
     // ----------------------------------------------------------
 
+    const removedAt = new Date();
+
     await this.prisma.tenantMemberRole.update({
       where: {
         id: assignment.id,
       },
-
       data: {
         isActive: false,
-        removedAt: new Date(),
+        removedAt,
       },
     });
 
@@ -809,14 +859,18 @@ export class RolesService {
       action: AuditAction.ROLE_REMOVED,
       resource: AuditResource.USER,
       resourceId: userId,
-
       metadata: {
         roleId: role.id,
         roleName: role.name,
         roleSlug: role.slug,
         assignmentId: assignment.id,
+        removedAt: removedAt.toISOString(),
       },
     });
+
+    // ----------------------------------------------------------
+    // RESPONSE
+    // ----------------------------------------------------------
 
     return {
       message: 'Tenant role removed successfully',
@@ -1037,6 +1091,13 @@ export class RolesService {
         isActive: true,
         isDeleted: false,
       },
+      select: {
+        id: true,
+        tenantId: true,
+        scope: true,
+        name: true,
+        slug: true,
+      },
     });
 
     if (!role) {
@@ -1059,6 +1120,12 @@ export class RolesService {
         isActive: true,
         isDeleted: false,
       },
+      select: {
+        id: true,
+        name: true,
+        slug: true,
+        description: true,
+      },
     });
 
     if (!permission) {
@@ -1071,12 +1138,17 @@ export class RolesService {
 
     const existing = await this.prisma.rolePermission.findFirst({
       where: {
-        roleId,
-        permissionId,
+        roleId: role.id,
+        permissionId: permission.id,
+      },
+      select: {
+        id: true,
+        isActive: true,
+        removedAt: true,
       },
     });
 
-    if (existing?.isActive) {
+    if (existing?.isActive && !existing.removedAt) {
       throw new ConflictException(
         'Permission is already assigned to this role',
       );
@@ -1085,6 +1157,8 @@ export class RolesService {
     // ----------------------------------------------------------
     // CREATE OR REACTIVATE
     // ----------------------------------------------------------
+
+    const now = new Date();
 
     let rolePermission;
 
@@ -1096,7 +1170,7 @@ export class RolesService {
         data: {
           isActive: true,
           removedAt: null,
-          assignedAt: new Date(),
+          assignedAt: now,
           assignedBy: requestingUserId,
         },
         include: {
@@ -1107,11 +1181,12 @@ export class RolesService {
     } else {
       rolePermission = await this.prisma.rolePermission.create({
         data: {
-          roleId,
-          permissionId,
+          roleId: role.id,
+          permissionId: permission.id,
           assignedBy: requestingUserId,
+          isActive: true,
+          assignedAt: now,
         },
-
         include: {
           permission: true,
           role: true,
@@ -1126,11 +1201,9 @@ export class RolesService {
     await this.auditService.record({
       actorId: requestingUserId,
       tenantId: role.tenantId,
-
       action: AuditAction.PERMISSION_ASSIGNED,
       resource: AuditResource.ROLE,
       resourceId: role.id,
-
       metadata: {
         permissionId: permission.id,
         permissionName: permission.name,
@@ -1144,9 +1217,12 @@ export class RolesService {
       },
     });
 
+    // ----------------------------------------------------------
+    // RESPONSE
+    // ----------------------------------------------------------
+
     return {
       message: 'Permission assigned to role successfully',
-
       rolePermission,
     };
   }
@@ -1170,6 +1246,13 @@ export class RolesService {
         isActive: true,
         isDeleted: false,
       },
+      select: {
+        id: true,
+        tenantId: true,
+        scope: true,
+        name: true,
+        slug: true,
+      },
     });
 
     if (!role) {
@@ -1192,6 +1275,12 @@ export class RolesService {
         isActive: true,
         isDeleted: false,
       },
+      select: {
+        id: true,
+        name: true,
+        slug: true,
+        description: true,
+      },
     });
 
     if (!permission) {
@@ -1204,10 +1293,17 @@ export class RolesService {
 
     const rolePermission = await this.prisma.rolePermission.findFirst({
       where: {
-        roleId,
-        permissionId,
+        roleId: role.id,
+        permissionId: permission.id,
         isActive: true,
         removedAt: null,
+      },
+      select: {
+        id: true,
+        roleId: true,
+        permissionId: true,
+        isActive: true,
+        removedAt: true,
       },
     });
 
@@ -1219,14 +1315,15 @@ export class RolesService {
     // SOFT REMOVE
     // ----------------------------------------------------------
 
+    const removedAt = new Date();
+
     await this.prisma.rolePermission.update({
       where: {
         id: rolePermission.id,
       },
-
       data: {
         isActive: false,
-        removedAt: new Date(),
+        removedAt,
       },
     });
 
@@ -1237,11 +1334,9 @@ export class RolesService {
     await this.auditService.record({
       actorId: requestingUserId,
       tenantId: role.tenantId,
-
       action: AuditAction.PERMISSION_REMOVED,
       resource: AuditResource.ROLE,
       resourceId: role.id,
-
       metadata: {
         permissionId: permission.id,
         permissionName: permission.name,
@@ -1252,8 +1347,13 @@ export class RolesService {
         roleSlug: role.slug,
 
         rolePermissionId: rolePermission.id,
+        removedAt: removedAt.toISOString(),
       },
     });
+
+    // ----------------------------------------------------------
+    // RESPONSE
+    // ----------------------------------------------------------
 
     return {
       message: 'Permission removed from role successfully',
