@@ -106,10 +106,10 @@ model User {
 
   systemRoles SystemRoleUser[]
 
-  assignedSystemRoles SystemRoleUser[]   @relation("SystemRoleAssignedBy")
-  assignedTenantRoles TenantMemberRole[] @relation("TenantRoleAssignedBy")
-  auditLogs           AuditLog[]
-  
+  assignedSystemRoles         SystemRoleUser[]         @relation("SystemRoleAssignedBy")
+  assignedTenantRoles         TenantMemberRole[]       @relation("TenantRoleAssignedBy")
+  assignedResourcePermissions RoleResourcePermission[] @relation("ResourcePermissionAssignedBy")
+  auditLogs                   AuditLog[]
 
   @@index([status])
   @@index([isDeleted])
@@ -197,9 +197,11 @@ model Tenant {
   createdAt DateTime @default(now()) @map("created_at")
   updatedAt DateTime @updatedAt @map("updated_at")
 
-  members   TenantMember[]
-  roles     Role[]
-  auditLogs AuditLog[]
+  members             TenantMember[]
+  roles               Role[]
+  auditLogs           AuditLog[]
+  resourcePermissions RoleResourcePermission[]
+  aiDocuments         AiDocument[]
 
   @@index([isActive])
   @@index([isDeleted])
@@ -256,9 +258,10 @@ model Role {
 
   tenant Tenant? @relation(fields: [tenantId], references: [id], onDelete: Cascade)
 
-  systemUsers   SystemRoleUser[]
-  tenantMembers TenantMemberRole[]
-  permissions   RolePermission[]
+  systemUsers             SystemRoleUser[]
+  tenantMembers           TenantMemberRole[]
+  permissions             RolePermission[]
+  roleResourcePermissions RoleResourcePermission[]
 
   @@unique([scope, slug, tenantId])
   @@index([scope])
@@ -346,7 +349,8 @@ model Permission {
   createdAt DateTime @default(now()) @map("created_at")
   updatedAt DateTime @updatedAt @map("updated_at")
 
-  rolePermissions RolePermission[]
+  rolePermissions     RolePermission[]
+  resourcePermissions RoleResourcePermission[]
 
   @@index([isActive])
   @@index([isDeleted])
@@ -385,19 +389,19 @@ model RolePermission {
 model AuditLog {
   id String @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
 
-  actorId    String?       @db.Uuid
-  tenantId   String?       @db.Uuid
+  actorId  String? @db.Uuid
+  tenantId String? @db.Uuid
 
   action     AuditAction
   resource   AuditResource
   resourceId String?       @db.Uuid
 
-  metadata   Json?
+  metadata Json?
 
-  ipAddress  String?
-  userAgent  String?
+  ipAddress String?
+  userAgent String?
 
-  createdAt  DateTime      @default(now())
+  createdAt DateTime @default(now())
 
   actor User? @relation(fields: [actorId], references: [id], onDelete: SetNull)
 
@@ -409,4 +413,94 @@ model AuditLog {
   @@index([action])
   @@index([createdAt])
   @@map("audit_logs")
+}
+
+model RoleResourcePermission {
+  id String @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+
+  roleId       String @map("role_id") @db.Uuid
+  permissionId String @map("permission_id") @db.Uuid
+  tenantId     String @map("tenant_id") @db.Uuid
+
+  resourceType String @map("resource_type")
+  resourceId   String @map("resource_id")
+
+  isActive Boolean @default(true) @map("is_active")
+
+  assignedAt DateTime  @default(now()) @map("assigned_at")
+  removedAt  DateTime? @map("removed_at")
+
+  assignedBy String? @map("assigned_by") @db.Uuid
+
+  metadata Json?
+
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  role       Role       @relation(fields: [roleId], references: [id], onDelete: Cascade)
+  permission Permission @relation(fields: [permissionId], references: [id], onDelete: Cascade)
+  tenant     Tenant     @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  assigner User? @relation("ResourcePermissionAssignedBy", fields: [assignedBy], references: [id], onDelete: SetNull)
+
+  @@unique([tenantId, roleId, permissionId, resourceType, resourceId])
+  @@index([tenantId, resourceType, resourceId], map: "rrp_tenant_resource_idx")
+  @@index([tenantId, resourceType, resourceId, permissionId, isActive], map: "rrp_tenant_resource_permission_active_idx")
+  @@index([roleId, resourceType, resourceId], map: "rrp_role_resource_idx")
+  @@index([permissionId, resourceType, resourceId], map: "rrp_permission_resource_idx")
+  @@index([assignedBy], map: "rrp_assigned_by_idx")
+  @@map("role_resource_permissions")
+}
+
+model AiDocument {
+  id String @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+
+  tenantId String? @map("tenant_id") @db.Uuid
+
+  sourceType String @map("source_type")
+  sourceId   String @map("source_id")
+
+  content     String
+  contentHash String @map("content_hash")
+
+  metadata Json?
+
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  tenant Tenant? @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  chunks AiDocumentChunk[]
+
+  @@unique([tenantId, sourceType, sourceId])
+  @@index([tenantId])
+  @@index([tenantId, sourceType])
+  @@map("ai_documents")
+}
+
+model AiDocumentChunk {
+  id String @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+
+  documentId String @map("document_id") @db.Uuid
+
+  chunkIndex Int @map("chunk_index")
+
+  content     String
+  contentHash String @map("content_hash")
+
+  metadata Json?
+
+  searchVector Unsupported("tsvector")?
+  embedding    Unsupported("vector")?
+
+  tokenCount Int? @map("token_count")
+
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  document AiDocument @relation(fields: [documentId], references: [id], onDelete: Cascade)
+
+  @@unique([documentId, chunkIndex])
+  @@index([documentId])
+  @@map("ai_document_chunks")
 }

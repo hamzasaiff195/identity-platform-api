@@ -14,6 +14,7 @@ import { AuditService } from '../audit/audit.service';
 import { CreateTenantDto } from './dto/create-tenant.dto';
 import { UpdateTenantDto } from './dto/update-tenant.dto';
 import { TenantQueryDto } from './dto/tenant-query.dto';
+import { AiIndexingService } from '../ai/indexing/ai-indexing.service';
 
 @Injectable()
 export class TenantsService {
@@ -22,6 +23,7 @@ export class TenantsService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly auditService: AuditService,
+    private readonly aiIndexingService: AiIndexingService,
   ) {}
 
   // ==========================================================================
@@ -115,6 +117,17 @@ export class TenantsService {
         name: tenant.name,
         slug: tenant.slug,
       },
+    });
+
+    // ----------------------------------------------------------
+    // AI INDEXING
+    // ----------------------------------------------------------
+    // Do not make tenant creation fail if AI indexing fails.
+    void this.aiIndexingService.indexTenant(tenant.id).catch((error) => {
+      this.logger.error(
+        `Failed to index tenant ${tenant.id} after creation`,
+        error instanceof Error ? error.stack : String(error),
+      );
     });
 
     return {
@@ -425,6 +438,21 @@ export class TenantsService {
         changes: data,
       },
     });
+
+    // ----------------------------------------------------------
+    // AI INDEXING
+    // ----------------------------------------------------------
+
+    // Rebuild the tenant AI document because tenant information
+    // may have changed.
+    void this.aiIndexingService.indexTenant(tenantId).catch((error) => {
+      this.logger.error(
+        `Failed to re-index tenant ${tenantId} after update`,
+        error instanceof Error ? error.stack : String(error),
+      );
+    });
+
+    return updatedTenant;
 
     return updatedTenant;
   }

@@ -14,7 +14,9 @@ import { PermissionsModule } from './permissions/permissions.module';
 import { AuthorizationModule } from './authorization/authorization.module';
 import { SystemRolesModule } from './system-roles/system-roles.module';
 import { AuditModule } from './audit/audit.module';
-
+import { AiModule } from './ai/ai.module';
+import { AiSearchModule } from './ai/search/ai-search.module';
+import { EmbeddingModule } from './ai/embeddings/embedding.module';
 @Module({
   imports: [
     ConfigModule.forRoot({
@@ -32,6 +34,9 @@ import { AuditModule } from './audit/audit.module';
     AuthorizationModule,
     SystemRolesModule,
     AuditModule,
+    AiModule,
+    AiSearchModule,
+    EmbeddingModule,
   ],
 
   controllers: [AppController],

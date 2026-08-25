@@ -3,6 +3,7 @@ import {
   ForbiddenException,
   Injectable,
   NotFoundException,
+  Logger,
 } from '@nestjs/common';
 
 import { AuditAction, AuditResource } from '@prisma/client';
@@ -12,12 +13,16 @@ import { AuditService } from '../audit/audit.service';
 
 import { CreateRoleDto } from './dto/create-role.dto';
 import { UpdateRoleDto } from './dto/update-role.dto';
+import { AiIndexingService } from '../ai/indexing/ai-indexing.service';
 
 @Injectable()
 export class RolesService {
+  private readonly logger = new Logger(RolesService.name);
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly auditService: AuditService,
+    private readonly aiIndexingService: AiIndexingService,
   ) {}
 
   // ============================================================
@@ -224,6 +229,17 @@ export class RolesService {
         roleName: role.name,
         roleSlug: role.slug,
       },
+    });
+
+    // ----------------------------------------------------------
+    // AI INDEXING
+    // ----------------------------------------------------------
+
+    void this.aiIndexingService.indexTenant(tenantId).catch((error) => {
+      console.error(
+        `Failed to index tenant ${tenantId} after role creation`,
+        error,
+      );
     });
 
     return {
@@ -483,6 +499,17 @@ export class RolesService {
       },
     });
 
+    // ----------------------------------------------------------
+    // AI RE-INDEXING
+    // ----------------------------------------------------------
+
+    void this.aiIndexingService.indexTenant(role.tenantId).catch((error) => {
+      console.error(
+        `Failed to re-index tenant ${role.tenantId} after role update`,
+        error,
+      );
+    });
+
     return {
       message: 'Role updated successfully',
       role: updatedRole,
@@ -569,6 +596,17 @@ export class RolesService {
         roleName: role.name,
         roleSlug: role.slug,
       },
+    });
+
+    // ----------------------------------------------------------
+    // AI RE-INDEXING
+    // ----------------------------------------------------------
+
+    void this.aiIndexingService.indexTenant(role.tenantId).catch((error) => {
+      console.error(
+        `Failed to re-index tenant ${role.tenantId} after role deletion`,
+        error,
+      );
     });
 
     return {
@@ -1208,14 +1246,29 @@ export class RolesService {
         permissionId: permission.id,
         permissionName: permission.name,
         permissionSlug: permission.slug,
-
         roleId: role.id,
         roleName: role.name,
         roleSlug: role.slug,
-
         rolePermissionId: rolePermission.id,
       },
     });
+
+    // ----------------------------------------------------------
+    // AI RE-INDEXING
+    // ----------------------------------------------------------
+    //
+    // The role document contains its permissions.
+    // Since the permission list changed, regenerate the
+    // tenant's AI documents/chunks.
+
+    if (role.tenantId) {
+      void this.aiIndexingService.indexTenant(role.tenantId).catch((error) => {
+        this.logger.error(
+          `Failed to re-index tenant ${role.tenantId} after assigning permission ${permission.slug}`,
+          error instanceof Error ? error.stack : String(error),
+        );
+      });
+    }
 
     // ----------------------------------------------------------
     // RESPONSE
@@ -1341,15 +1394,34 @@ export class RolesService {
         permissionId: permission.id,
         permissionName: permission.name,
         permissionSlug: permission.slug,
-
         roleId: role.id,
         roleName: role.name,
         roleSlug: role.slug,
-
         rolePermissionId: rolePermission.id,
         removedAt: removedAt.toISOString(),
       },
     });
+
+    // ----------------------------------------------------------
+    // AI RE-INDEXING
+    // ----------------------------------------------------------
+    //
+    // The permission was removed from the role.
+    // Regenerate the tenant's AI index so the old permission
+    // does not remain in semantic search.
+
+    this.logger.log(
+      `Re-indexing tenant ${role.tenantId} after removing permission ${permission.slug}`,
+    );
+
+    if (role.tenantId) {
+      void this.aiIndexingService.indexTenant(role.tenantId).catch((error) => {
+        this.logger.error(
+          `Failed to re-index tenant ${role.tenantId} after removing permission ${permission.slug}`,
+          error instanceof Error ? error.stack : String(error),
+        );
+      });
+    }
 
     // ----------------------------------------------------------
     // RESPONSE

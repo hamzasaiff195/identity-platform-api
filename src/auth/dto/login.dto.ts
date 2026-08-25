@@ -10,7 +10,7 @@ export class LoginDto {
   email: string;
 
   @ApiProperty({
-    example: 'StrongPassword123!',
+    example: 'test1234',
     description: 'User password',
     minLength: 8,
   })

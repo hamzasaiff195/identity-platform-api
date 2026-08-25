@@ -8,12 +8,14 @@ import { AuditAction, AuditResource } from '@prisma/client';
 
 import { PrismaService } from '../prisma/prisma.service';
 import { AuditService } from '../audit/audit.service';
+import { AiIndexingService } from '../ai/indexing/ai-indexing.service';
 
 @Injectable()
 export class PermissionsService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly auditService: AuditService,
+    private readonly aiIndexingService: AiIndexingService,
   ) {}
 
   // ==========================================================================
@@ -308,5 +310,47 @@ export class PermissionsService {
     });
 
     return deletedPermission;
+  }
+
+  private async reindexAffectedTenants(permissionId: string) {
+    const rolePermissions = await this.prisma.rolePermission.findMany({
+      where: {
+        permissionId,
+        isActive: true,
+        removedAt: null,
+        role: {
+          scope: 'TENANT',
+          tenantId: {
+            not: null,
+          },
+          isActive: true,
+          isDeleted: false,
+        },
+      },
+      select: {
+        role: {
+          select: {
+            tenantId: true,
+          },
+        },
+      },
+    });
+
+    const tenantIds = [
+      ...new Set(
+        rolePermissions
+          .map((rp) => rp.role.tenantId)
+          .filter((tenantId): tenantId is string => Boolean(tenantId)),
+      ),
+    ];
+
+    for (const tenantId of tenantIds) {
+      void this.aiIndexingService.indexTenant(tenantId).catch((error) => {
+        console.error(
+          `Failed to re-index tenant ${tenantId} after permission ${permissionId} change`,
+          error,
+        );
+      });
+    }
   }
 }

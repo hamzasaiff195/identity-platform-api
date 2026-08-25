@@ -1,7 +1,10 @@
 import 'dotenv/config';
 
-import { PrismaClient } from '@prisma/client';
+import { AuthProvider, PrismaClient } from '@prisma/client';
+
 import { PrismaPg } from '@prisma/adapter-pg';
+
+import argon2 from 'argon2';
 
 const databaseUrl = process.env.DATABASE_URL;
 
@@ -16,6 +19,10 @@ const adapter = new PrismaPg({
 const prisma = new PrismaClient({
   adapter,
 });
+
+// =========================================================
+// PERMISSIONS
+// =========================================================
 
 const permissions = [
   {
@@ -75,22 +82,30 @@ const permissions = [
   },
 ];
 
+// =========================================================
+// MAIN
+// =========================================================
+
 async function main() {
   console.log('----------------------------------------');
-  console.log('Seeding permissions...');
+  console.log('Starting database seed...');
   console.log('----------------------------------------');
 
-  const permissionMap = new Map<string, string>();
-
-  // ---------------------------------------------------------
+  // =======================================================
   // PERMISSIONS
-  // ---------------------------------------------------------
+  // =======================================================
+
+  console.log('');
+  console.log('Seeding permissions...');
+
+  const permissionMap = new Map<string, string>();
 
   for (const permission of permissions) {
     const record = await prisma.permission.upsert({
       where: {
         slug: permission.slug,
       },
+
       update: {
         name: permission.name,
         description: permission.description,
@@ -98,6 +113,7 @@ async function main() {
         isDeleted: false,
         deletedAt: null,
       },
+
       create: {
         name: permission.name,
         slug: permission.slug,
@@ -110,10 +126,11 @@ async function main() {
 
   console.log(`Seeded ${permissionMap.size} permissions.`);
 
-  // ---------------------------------------------------------
+  // =======================================================
   // SUPER ADMIN ROLE
-  // ---------------------------------------------------------
+  // =======================================================
 
+  console.log('');
   console.log('Seeding Super Admin role...');
 
   const existingSuperAdminRole = await prisma.role.findFirst({
@@ -129,11 +146,11 @@ async function main() {
         where: {
           id: existingSuperAdminRole.id,
         },
+
         data: {
           name: 'Super Admin',
           description: 'Full system-wide administrative access',
           scope: 'SYSTEM',
-          tenantId: null,
           isActive: true,
           isDeleted: false,
           deletedAt: null,
@@ -145,15 +162,14 @@ async function main() {
           slug: 'super-admin',
           description: 'Full system-wide administrative access',
           scope: 'SYSTEM',
-          tenantId: null,
           isActive: true,
           isDeleted: false,
         },
       });
 
-  // ---------------------------------------------------------
+  // =======================================================
   // SUPER ADMIN PERMISSIONS
-  // ---------------------------------------------------------
+  // =======================================================
 
   await prisma.rolePermission.deleteMany({
     where: {
@@ -180,10 +196,11 @@ async function main() {
 
   console.log('Super Admin permissions assigned.');
 
-  // ---------------------------------------------------------
-  // TENANT ADMIN ROLE TEMPLATE
-  // ---------------------------------------------------------
+  // =======================================================
+  // TENANT ADMIN ROLE
+  // =======================================================
 
+  console.log('');
   console.log('Seeding Tenant Admin role...');
 
   const existingTenantAdminRole = await prisma.role.findFirst({
@@ -199,11 +216,11 @@ async function main() {
         where: {
           id: existingTenantAdminRole.id,
         },
+
         data: {
           name: 'Tenant Admin',
           description: 'Full administrative access within a tenant',
           scope: 'TENANT',
-          tenantId: null,
           isActive: true,
           isDeleted: false,
           deletedAt: null,
@@ -215,7 +232,6 @@ async function main() {
           slug: 'tenant-admin',
           description: 'Full administrative access within a tenant',
           scope: 'TENANT',
-          tenantId: null,
           isActive: true,
           isDeleted: false,
         },
@@ -246,10 +262,11 @@ async function main() {
 
   console.log('Tenant Admin permissions assigned.');
 
-  // ---------------------------------------------------------
-  // TENANT MANAGER ROLE TEMPLATE
-  // ---------------------------------------------------------
+  // =======================================================
+  // TENANT MANAGER ROLE
+  // =======================================================
 
+  console.log('');
   console.log('Seeding Tenant Manager role...');
 
   const existingTenantManagerRole = await prisma.role.findFirst({
@@ -265,11 +282,11 @@ async function main() {
         where: {
           id: existingTenantManagerRole.id,
         },
+
         data: {
           name: 'Tenant Manager',
           description: 'Management access within a tenant',
           scope: 'TENANT',
-          tenantId: null,
           isActive: true,
           isDeleted: false,
           deletedAt: null,
@@ -281,7 +298,6 @@ async function main() {
           slug: 'tenant-manager',
           description: 'Management access within a tenant',
           scope: 'TENANT',
-          tenantId: null,
           isActive: true,
           isDeleted: false,
         },
@@ -319,10 +335,11 @@ async function main() {
 
   console.log('Tenant Manager permissions assigned.');
 
-  // ---------------------------------------------------------
-  // TENANT VIEWER ROLE TEMPLATE
-  // ---------------------------------------------------------
+  // =======================================================
+  // TENANT VIEWER ROLE
+  // =======================================================
 
+  console.log('');
   console.log('Seeding Tenant Viewer role...');
 
   const existingTenantViewerRole = await prisma.role.findFirst({
@@ -338,11 +355,11 @@ async function main() {
         where: {
           id: existingTenantViewerRole.id,
         },
+
         data: {
           name: 'Tenant Viewer',
           description: 'Read-only tenant access',
           scope: 'TENANT',
-          tenantId: null,
           isActive: true,
           isDeleted: false,
           deletedAt: null,
@@ -354,7 +371,6 @@ async function main() {
           slug: 'tenant-viewer',
           description: 'Read-only tenant access',
           scope: 'TENANT',
-          tenantId: null,
           isActive: true,
           isDeleted: false,
         },
@@ -389,88 +405,158 @@ async function main() {
 
   console.log('Tenant Viewer permissions assigned.');
 
-  // ---------------------------------------------------------
-  // ASSIGN SUPER ADMIN TO USER
-  // ---------------------------------------------------------
+  // =======================================================
+  // SUPER ADMIN USER BOOTSTRAP
+  // =======================================================
+
+  console.log('');
+  console.log('----------------------------------------');
+  console.log('Bootstrapping Super Admin user...');
+  console.log('----------------------------------------');
 
   const superAdminEmail = process.env.SUPER_ADMIN_EMAIL?.trim().toLowerCase();
 
+  const superAdminPassword = process.env.SUPER_ADMIN_PASSWORD;
+
   if (!superAdminEmail) {
-    console.log(
-      'SUPER_ADMIN_EMAIL is not configured. Skipping Super Admin assignment.',
-    );
-  } else {
-    console.log(`Looking for Super Admin user: ${superAdminEmail}`);
-
-    const superAdminUser = await prisma.user.findUnique({
-      where: {
-        email: superAdminEmail,
-      },
-    });
-
-    if (!superAdminUser) {
-      throw new Error(
-        `Cannot assign Super Admin: user "${superAdminEmail}" was not found.`,
-      );
-    }
-
-    const existingAssignment = await prisma.systemRoleUser.findUnique({
-      where: {
-        userId_roleId: {
-          userId: superAdminUser.id,
-          roleId: superAdminRole.id,
-        },
-      },
-    });
-
-    if (existingAssignment) {
-      await prisma.systemRoleUser.update({
-        where: {
-          id: existingAssignment.id,
-        },
-        data: {
-          isActive: true,
-          removedAt: null,
-        },
-      });
-
-      console.log(`Super Admin assignment verified for: ${superAdminEmail}`);
-    } else {
-      await prisma.systemRoleUser.create({
-        data: {
-          userId: superAdminUser.id,
-          roleId: superAdminRole.id,
-          isActive: true,
-          removedAt: null,
-        },
-      });
-
-      console.log(`Super Admin assigned to: ${superAdminEmail}`);
-    }
-
-    console.log(`Super Admin user ID: ${superAdminUser.id}`);
+    throw new Error('SUPER_ADMIN_EMAIL is not configured');
   }
 
-  // ---------------------------------------------------------
+  if (!superAdminPassword) {
+    throw new Error('SUPER_ADMIN_PASSWORD is not configured');
+  }
+
+  console.log(`Super Admin email: ${superAdminEmail}`);
+
+  let superAdminUser = await prisma.user.findUnique({
+    where: {
+      email: superAdminEmail,
+    },
+  });
+
+  // =======================================================
+  // CREATE USER
+  // =======================================================
+
+  if (!superAdminUser) {
+    console.log('Super Admin user does not exist. Creating...');
+
+    const passwordHash = await argon2.hash(superAdminPassword);
+
+    superAdminUser = await prisma.$transaction(async (tx) => {
+      const user = await tx.user.create({
+        data: {
+          email: superAdminEmail,
+          passwordHash,
+        },
+      });
+
+      await tx.authIdentity.create({
+        data: {
+          userId: user.id,
+          provider: AuthProvider.PASSWORD,
+          providerUserId: user.id,
+        },
+      });
+
+      return user;
+    });
+
+    console.log(`Super Admin user created: ${superAdminUser.id}`);
+  } else {
+    console.log(`Super Admin user already exists: ${superAdminUser.id}`);
+  }
+
+  // =======================================================
+  // ENSURE PASSWORD AUTH IDENTITY
+  // =======================================================
+
+  const passwordIdentity = await prisma.authIdentity.findFirst({
+    where: {
+      userId: superAdminUser.id,
+      provider: AuthProvider.PASSWORD,
+    },
+  });
+
+  if (!passwordIdentity) {
+    await prisma.authIdentity.create({
+      data: {
+        userId: superAdminUser.id,
+        provider: AuthProvider.PASSWORD,
+        providerUserId: superAdminUser.id,
+      },
+    });
+
+    console.log('PASSWORD AuthIdentity created.');
+  } else {
+    console.log('PASSWORD AuthIdentity already exists.');
+  }
+
+  // =======================================================
+  // ASSIGN SUPER ADMIN ROLE
+  // =======================================================
+
+  const existingAssignment = await prisma.systemRoleUser.findUnique({
+    where: {
+      userId_roleId: {
+        userId: superAdminUser.id,
+        roleId: superAdminRole.id,
+      },
+    },
+  });
+
+  if (existingAssignment) {
+    await prisma.systemRoleUser.update({
+      where: {
+        id: existingAssignment.id,
+      },
+
+      data: {
+        isActive: true,
+        removedAt: null,
+      },
+    });
+
+    console.log('Super Admin role assignment verified.');
+  } else {
+    await prisma.systemRoleUser.create({
+      data: {
+        userId: superAdminUser.id,
+        roleId: superAdminRole.id,
+        isActive: true,
+        removedAt: null,
+      },
+    });
+
+    console.log('Super Admin role assigned.');
+  }
+
+  // =======================================================
   // SUMMARY
-  // ---------------------------------------------------------
+  // =======================================================
 
   console.log('');
   console.log('----------------------------------------');
   console.log('Seeding completed successfully.');
   console.log('----------------------------------------');
+
   console.log(`Permissions: ${permissionMap.size}`);
-  console.log(`Super Admin: ${superAdminRole.id}`);
+  console.log(`Super Admin User: ${superAdminUser.email}`);
+  console.log(`Super Admin User ID: ${superAdminUser.id}`);
+  console.log(`Super Admin Role: ${superAdminRole.id}`);
   console.log(`Tenant Admin: ${tenantAdminRole.id}`);
   console.log(`Tenant Manager: ${tenantManagerRole.id}`);
   console.log(`Tenant Viewer: ${tenantViewerRole.id}`);
+
   console.log('----------------------------------------');
 }
 
 main()
   .catch((error) => {
+    console.error('');
     console.error('Seeding failed:');
     console.error(error);
+
     process.exit(1);
   })
   .finally(async () => {
