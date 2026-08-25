@@ -1,4 +1,4 @@
-export interface AiSearchResult {
+export type AiSearchResult = {
   id: string;
 
   documentId: string;
@@ -7,17 +7,22 @@ export interface AiSearchResult {
 
   content: string;
 
-  chunkMetadata: unknown;
-
   sourceType: string;
 
   sourceId: string;
 
+  chunkMetadata: unknown;
+
   documentMetadata: unknown;
+
+  /**
+   * Structured source data used by the frontend.
+   */
+  data: unknown;
 
   semanticScore: number;
 
   keywordScore: number;
 
   hybridScore: number;
-}
+};
