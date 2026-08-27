@@ -1,277 +1,170 @@
-import {
-  BadRequestException,
-  ForbiddenException,
-  Inject,
-  Injectable,
-  InternalServerErrorException,
-} from '@nestjs/common';
-
-import { Prisma } from '@prisma/client';
-
+import { Injectable, Logger } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
-import { AuthorizationService } from '../../authorization/authorization.service';
-
-import {
-  EMBEDDING_PROVIDER,
-  type EmbeddingProvider,
-} from '../embeddings/embedding.interface';
-
-import type { AiSearchResult } from '../search/types/search-result.type';
+import { DocumentIndexerService } from '../documents/document-indexer.service';
 
 @Injectable()
-export class AiSearchService {
+export class AiIndexingService {
+  private readonly logger = new Logger(AiIndexingService.name);
+
   constructor(
     private readonly prisma: PrismaService,
-    private readonly authorizationService: AuthorizationService,
-
-    @Inject(EMBEDDING_PROVIDER)
-    private readonly embeddingProvider: EmbeddingProvider,
+    private readonly documentIndexer: DocumentIndexerService,
   ) {}
 
-  async search(
-    requestingUserId: string,
-    query: string,
-    tenantId?: string,
-    limit = 10,
-  ): Promise<AiSearchResult[]> {
-    const normalizedQuery = query.trim();
+  async indexTenant(tenantId: string) {
+    const tenant = await this.prisma.tenant.findFirst({
+      where: {
+        id: tenantId,
+        isActive: true,
+        isDeleted: false,
+      },
+      include: {
+        roles: {
+          where: {
+            isActive: true,
+            isDeleted: false,
+          },
+          include: {
+            permissions: {
+              where: {
+                isActive: true,
+              },
+              include: {
+                permission: true,
+              },
+            },
+          },
+        },
+      },
+    });
 
-    if (!normalizedQuery) {
-      return [];
+    if (!tenant) {
+      throw new Error('Tenant not found');
     }
 
-    const safeLimit = Math.min(Math.max(limit, 1), 50);
+    let indexed = 0;
 
     // ----------------------------------------------------------
-    // SYSTEM ROLE CHECK
+    // TENANT DOCUMENT
     // ----------------------------------------------------------
 
-    const isSuperAdmin =
-      await this.authorizationService.isSuperAdmin(requestingUserId);
+    const tenantContent = `
+Tenant: ${tenant.name}
+
+Tenant slug: ${tenant.slug}
+
+Description:
+${tenant.description ?? 'No description'}
+
+Legal name:
+${tenant.legalName ?? 'No legal name'}
+
+Contact email:
+${tenant.contactEmail ?? 'No contact email'}
+
+Contact phone:
+${tenant.contactPhone ?? 'No contact phone'}
+
+Website:
+${tenant.websiteUrl ?? 'No website'}
+
+Country:
+${tenant.country ?? 'No country'}
+
+State:
+${tenant.state ?? 'No state'}
+
+City:
+${tenant.city ?? 'No city'}
+
+Timezone:
+${tenant.timezone ?? 'No timezone'}
+`.trim();
+
+    await this.documentIndexer.indexDocument({
+      tenantId: tenant.id,
+      sourceType: 'TENANT',
+      sourceId: tenant.id,
+      content: tenantContent,
+      metadata: {
+        tenantId: tenant.id,
+        tenantName: tenant.name,
+        tenantSlug: tenant.slug,
+      },
+    });
+
+    indexed++;
 
     // ----------------------------------------------------------
-    // TENANT RESOLUTION
+    // ROLE DOCUMENTS
     // ----------------------------------------------------------
 
-    if (!isSuperAdmin && !tenantId) {
-      throw new BadRequestException('tenantId is required');
+    for (const role of tenant.roles) {
+      const permissions = role.permissions
+        .map((rp) => rp.permission.slug)
+        .join(', ');
+
+      const content = `
+Tenant: ${tenant.name}
+
+Role: ${role.name}
+
+Role slug: ${role.slug}
+
+Role scope: ${role.scope}
+
+Description:
+${role.description ?? 'No description'}
+
+Permissions:
+${permissions || 'No permissions assigned'}
+`.trim();
+
+      await this.documentIndexer.indexDocument({
+        tenantId: tenant.id,
+        sourceType: 'ROLE',
+        sourceId: role.id,
+        content,
+        metadata: {
+          tenantId: tenant.id,
+          roleId: role.id,
+          roleName: role.name,
+          roleSlug: role.slug,
+        },
+      });
+
+      indexed++;
     }
 
-    // ----------------------------------------------------------
-    // NORMAL USER TENANT AUTHORIZATION
-    // ----------------------------------------------------------
+    this.logger.log(`Indexed tenant ${tenant.id}: ${indexed} AI documents`);
 
-    if (!isSuperAdmin && tenantId) {
-      const canAccessTenant = await this.authorizationService.canAccessTenant(
-        requestingUserId,
-        tenantId,
-        'tenant.read',
-      );
+    return {
+      tenantId: tenant.id,
+      indexed,
+    };
+  }
 
-      if (!canAccessTenant) {
-        throw new ForbiddenException('You do not have access to this tenant');
-      }
+  async indexAllTenants() {
+    const tenants = await this.prisma.tenant.findMany({
+      where: {
+        isActive: true,
+        isDeleted: false,
+      },
+      select: {
+        id: true,
+      },
+    });
+
+    let total = 0;
+
+    for (const tenant of tenants) {
+      const result = await this.indexTenant(tenant.id);
+      total += result.indexed;
     }
 
-    // ----------------------------------------------------------
-    // EMBEDDING
-    // ----------------------------------------------------------
-
-    const embedding = await this.embeddingProvider.embed(normalizedQuery);
-
-    const vector = `[${embedding.join(',')}]`;
-
-    // ----------------------------------------------------------
-    // TENANT FILTER
-    // ----------------------------------------------------------
-
-    const tenantCondition = tenantId
-      ? Prisma.sql`
-          AND d.tenant_id = ${tenantId}::uuid
-        `
-      : Prisma.empty;
-
-    // ----------------------------------------------------------
-    // SEARCH
-    //
-    // We deliberately retrieve more candidates from both search
-    // strategies before calculating the final hybrid ranking.
-    //
-    // This prevents a highly relevant keyword result from being
-    // discarded simply because it wasn't in the semantic top N.
-    // ----------------------------------------------------------
-
-    const candidateLimit = Math.min(Math.max(safeLimit * 5, 20), 100);
-
-    try {
-      const results = await this.prisma.$queryRaw<AiSearchResult[]>(
-        Prisma.sql`
-          WITH semantic_candidates AS (
-            SELECT
-              c.id,
-              c.document_id AS "documentId",
-              c.chunk_index AS "chunkIndex",
-              c.content,
-              c.metadata AS "chunkMetadata",
-              d.source_type AS "sourceType",
-              d.source_id AS "sourceId",
-              d.metadata AS "documentMetadata",
-
-              GREATEST(
-                0,
-                LEAST(
-                  1,
-                  1 - (c.embedding <=> ${vector}::vector)
-                )
-              )::float AS "semanticScore"
-
-            FROM ai_document_chunks c
-
-            INNER JOIN ai_documents d
-              ON d.id = c.document_id
-
-            WHERE
-              c.embedding IS NOT NULL
-              ${tenantCondition}
-
-            ORDER BY
-              c.embedding <=> ${vector}::vector
-
-            LIMIT ${candidateLimit}
-          ),
-
-          keyword_raw AS (
-            SELECT
-              c.id,
-
-              ts_rank_cd(
-                c."searchVector",
-                websearch_to_tsquery(
-                  'english',
-                  ${normalizedQuery}
-                )
-              )::float AS "rawKeywordScore"
-
-            FROM ai_document_chunks c
-
-            INNER JOIN ai_documents d
-              ON d.id = c.document_id
-
-            WHERE
-              c."searchVector" IS NOT NULL
-
-              AND c."searchVector" @@
-                websearch_to_tsquery(
-                  'english',
-                  ${normalizedQuery}
-                )
-
-              ${tenantCondition}
-
-            ORDER BY
-              "rawKeywordScore" DESC
-
-            LIMIT ${candidateLimit}
-          ),
-
-          keyword_candidates AS (
-            SELECT
-              id,
-
-              CASE
-                WHEN MAX("rawKeywordScore") OVER () > 0
-                THEN
-                  "rawKeywordScore"
-                  /
-                  MAX("rawKeywordScore") OVER ()
-                ELSE 0
-              END::float AS "keywordScore"
-
-            FROM keyword_raw
-          ),
-
-          candidates AS (
-            SELECT id
-            FROM semantic_candidates
-
-            UNION
-
-            SELECT id
-            FROM keyword_candidates
-          ),
-
-          combined AS (
-            SELECT
-              c.id,
-              c.document_id AS "documentId",
-              c.chunk_index AS "chunkIndex",
-              c.content,
-              c.metadata AS "chunkMetadata",
-              d.source_type AS "sourceType",
-              d.source_id AS "sourceId",
-              d.metadata AS "documentMetadata",
-
-              COALESCE(
-                s."semanticScore",
-                0
-              )::float AS "semanticScore",
-
-              COALESCE(
-                k."keywordScore",
-                0
-              )::float AS "keywordScore"
-
-            FROM candidates candidate
-
-            INNER JOIN ai_document_chunks c
-              ON c.id = candidate.id
-
-            INNER JOIN ai_documents d
-              ON d.id = c.document_id
-
-            LEFT JOIN semantic_candidates s
-              ON s.id = c.id
-
-            LEFT JOIN keyword_candidates k
-              ON k.id = c.id
-          )
-
-          SELECT
-            id,
-            "documentId",
-            "chunkIndex",
-            content,
-            "chunkMetadata",
-            "sourceType",
-            "sourceId",
-            "documentMetadata",
-
-            "semanticScore",
-
-            "keywordScore",
-
-            (
-              ("semanticScore" * 0.70)
-              +
-              ("keywordScore" * 0.30)
-            )::float AS "hybridScore"
-
-          FROM combined
-
-          ORDER BY
-            "hybridScore" DESC,
-            "semanticScore" DESC,
-            "keywordScore" DESC
-
-          LIMIT ${safeLimit}
-        `,
-      );
-
-      return results;
-    } catch (error) {
-      console.error('AI SEARCH ERROR:', error);
-
-      throw new InternalServerErrorException('AI search failed');
-    }
+    return {
+      tenants: tenants.length,
+      indexed: total,
+    };
   }
 }
