@@ -1,3 +1,22 @@
+export type AiSearchMetadata = {
+  type?: string;
+
+  tenantId?: string;
+  tenantName?: string;
+  tenantSlug?: string;
+
+  roleId?: string;
+  roleName?: string;
+  roleSlug?: string;
+  roleScope?: string;
+
+  description?: string;
+
+  permissions?: string[];
+
+  capabilities?: string[];
+};
+
 export type AiSearchResult = {
   id: string;
 
@@ -11,14 +30,14 @@ export type AiSearchResult = {
 
   sourceId: string;
 
-  chunkMetadata: unknown;
+  chunkMetadata: AiSearchMetadata;
 
-  documentMetadata: unknown;
+  documentMetadata: AiSearchMetadata;
 
   /**
    * Structured source data used by the frontend.
    */
-  data: unknown;
+  data: AiSearchMetadata;
 
   semanticScore: number;
 
