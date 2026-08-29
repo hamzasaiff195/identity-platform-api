@@ -1,5 +1,4 @@
 import {
-  BadRequestException,
   ForbiddenException,
   Inject,
   Injectable,
@@ -18,12 +17,28 @@ import {
 
 import type { AiSearchResult } from './types/search-result.type';
 
-type AuthorizationPermission =
-  | 'tenant.read'
-  | 'tenant.update'
-  | 'tenant.member.read'
-  | 'tenant.member.add'
-  | 'tenant.member.remove';
+/* ========================================================================= */
+/* TYPES                                                                     */
+/* ========================================================================= */
+
+type SearchIntent =
+  | {
+      type: 'AUTHORIZATION';
+      permission: string;
+    }
+  | {
+      type: 'RESOURCE_AUTHORIZATION';
+      permission: string;
+      resourceType: string;
+      resourceId: string;
+    }
+  | {
+      type: 'GENERAL';
+    };
+
+/* ========================================================================= */
+/* AI SEARCH SERVICE                                                         */
+/* ========================================================================= */
 
 @Injectable()
 export class AiSearchService {
@@ -36,9 +51,9 @@ export class AiSearchService {
     private readonly embeddingProvider: EmbeddingProvider,
   ) {}
 
-  // ==========================================================================
-  // SEARCH
-  // ==========================================================================
+  /* ========================================================================= */
+  /* SEARCH                                                                    */
+  /* ========================================================================= */
 
   async search(
     requestingUserId: string,
@@ -46,7 +61,7 @@ export class AiSearchService {
     tenantId?: string,
     limit = 10,
   ): Promise<AiSearchResult[]> {
-    const normalizedQuery = query.trim();
+    const normalizedQuery = this.normalizeQuery(query);
 
     if (!normalizedQuery) {
       return [];
@@ -54,67 +69,515 @@ export class AiSearchService {
 
     const safeLimit = Math.min(Math.max(limit, 1), 50);
 
-    // =========================================================================
-    // SUPER ADMIN
-    // =========================================================================
-
     const isSuperAdmin =
       await this.authorizationService.isSuperAdmin(requestingUserId);
 
-    // =========================================================================
-    // TENANT VALIDATION
-    // =========================================================================
+    const intent = this.detectSearchIntent(normalizedQuery);
 
-    if (!isSuperAdmin && !tenantId) {
-      throw new BadRequestException('tenantId is required');
+    /* ----------------------------------------------------------------------- */
+    /* RESOURCE AUTHORIZATION                                                  */
+    /* ----------------------------------------------------------------------- */
+
+    if (intent.type === 'RESOURCE_AUTHORIZATION') {
+      return this.searchResourceAuthorization(
+        requestingUserId,
+        intent,
+        tenantId,
+        isSuperAdmin,
+        safeLimit,
+      );
     }
 
-    // =========================================================================
-    // TENANT AUTHORIZATION
-    // =========================================================================
+    /* ----------------------------------------------------------------------- */
+    /* STANDARD AUTHORIZATION                                                  */
+    /* ----------------------------------------------------------------------- */
 
-    if (!isSuperAdmin && tenantId) {
-      const canAccessTenant = await this.authorizationService.canAccessTenant(
+    if (intent.type === 'AUTHORIZATION') {
+      if (intent.permission === '__UNRESOLVED__') {
+        return [];
+      }
+
+      return this.searchAuthorization(
+        requestingUserId,
+        intent.permission,
+        normalizedQuery,
+        tenantId,
+        isSuperAdmin,
+        safeLimit,
+      );
+    }
+
+    /* ----------------------------------------------------------------------- */
+    /* GENERAL SEARCH                                                          */
+    /* ----------------------------------------------------------------------- */
+
+    return this.searchGeneral(
+      requestingUserId,
+      normalizedQuery,
+      tenantId,
+      isSuperAdmin,
+      safeLimit,
+    );
+  }
+
+  /* ========================================================================= */
+  /* RESOURCE AUTHORIZATION SEARCH                                             */
+  /* ========================================================================= */
+
+  private async searchResourceAuthorization(
+    requestingUserId: string,
+    intent: Extract<SearchIntent, { type: 'RESOURCE_AUTHORIZATION' }>,
+    tenantId: string | undefined,
+    isSuperAdmin: boolean,
+    safeLimit: number,
+  ): Promise<AiSearchResult[]> {
+    /*
+     * Example:
+     *
+     * "Who can edit document abc?"
+     *
+     * resolves to:
+     *
+     * permission   = document.update
+     * resourceType = DOCUMENT
+     * resourceId   = abc
+     *
+     * IMPORTANT:
+     *
+     * AI/search metadata is NEVER treated as the authorization source.
+     *
+     * The live role_resource_permissions table is authoritative.
+     */
+
+    /* ----------------------------------------------------------------------- */
+    /* TENANT RESOLUTION                                                       */
+    /* ----------------------------------------------------------------------- */
+
+    let authorizedTenantIds: string[] = [];
+
+    if (tenantId) {
+      /*
+       * A normal user must at least be allowed to read the tenant
+       * before resource authorization information is exposed.
+       */
+
+      if (!isSuperAdmin) {
+        const allowed = await this.authorizationService.canAccessTenant(
+          requestingUserId,
+          tenantId,
+          'tenant.read',
+        );
+
+        if (!allowed) {
+          throw new ForbiddenException(
+            'You do not have permission to search this tenant',
+          );
+        }
+      }
+
+      authorizedTenantIds = [tenantId];
+    } else if (!isSuperAdmin) {
+      /*
+       * Without an explicit tenant, only search tenants that the user
+       * can actually access.
+       */
+
+      authorizedTenantIds = await this.getAuthorizedTenantIds(
+        requestingUserId,
+        'tenant.read',
+      );
+
+      if (authorizedTenantIds.length === 0) {
+        return [];
+      }
+    }
+
+    /* ----------------------------------------------------------------------- */
+    /* LIVE AUTHORIZATION CHECK                                                */
+    /* ----------------------------------------------------------------------- */
+
+    /*
+     * This is the authoritative authorization check.
+     *
+     * We DO NOT trust:
+     *
+     *   ai_documents.metadata.resourcePermissions
+     *
+     * because the AI index can become stale.
+     *
+     * Instead we check:
+     *
+     *   role_resource_permissions
+     *
+     * directly.
+     */
+
+    const resourcePermissionWhere: Prisma.RoleResourcePermissionWhereInput = {
+      permission: {
+        slug: intent.permission,
+
+        isActive: true,
+
+        isDeleted: false,
+      },
+
+      resourceType: intent.resourceType,
+
+      resourceId: intent.resourceId,
+
+      isActive: true,
+
+      removedAt: null,
+
+      role: {
+        scope: 'TENANT',
+
+        isActive: true,
+
+        isDeleted: false,
+      },
+
+      tenant: {
+        isActive: true,
+
+        isDeleted: false,
+
+        ...(authorizedTenantIds.length > 0
+          ? {
+              id: {
+                in: authorizedTenantIds,
+              },
+            }
+          : {}),
+      },
+    };
+
+    const liveResourcePermissions =
+      await this.prisma.roleResourcePermission.findMany({
+        where: resourcePermissionWhere,
+
+        select: {
+          roleId: true,
+
+          tenantId: true,
+
+          permission: {
+            select: {
+              slug: true,
+            },
+          },
+
+          role: {
+            select: {
+              id: true,
+
+              name: true,
+
+              slug: true,
+            },
+          },
+        },
+      });
+
+    /*
+     * No live grant means there is no authoritative answer.
+     *
+     * Do not fall back to semantic search.
+     */
+
+    if (liveResourcePermissions.length === 0) {
+      return [];
+    }
+
+    /* ----------------------------------------------------------------------- */
+    /* ROLE IDS                                                                 */
+    /* ----------------------------------------------------------------------- */
+
+    const roleIds = [
+      ...new Set(liveResourcePermissions.map((item) => item.roleId)),
+    ];
+
+    /* ----------------------------------------------------------------------- */
+    /* AI DOCUMENT SEARCH                                                      */
+    /* ----------------------------------------------------------------------- */
+
+    let tenantCondition = Prisma.empty;
+
+    if (authorizedTenantIds.length > 0) {
+      tenantCondition = Prisma.sql`
+        AND d.tenant_id IN (
+          ${Prisma.join(
+            authorizedTenantIds.map((id) => Prisma.sql`${id}::uuid`),
+            ', ',
+          )}
+        )
+      `;
+    }
+
+    try {
+      /*
+       * We retrieve only the ROLE documents corresponding to roles that
+       * currently have the live resource permission.
+       *
+       * No embedding is required here because the authorization query
+       * itself is deterministic.
+       */
+
+      const results = await this.prisma.$queryRaw<AiSearchResult[]>(
+        Prisma.sql`
+          SELECT
+            c.id,
+
+            c.document_id AS "documentId",
+
+            c.chunk_index AS "chunkIndex",
+
+            c.content,
+
+            d.source_type AS "sourceType",
+
+            d.source_id AS "sourceId",
+
+            c.metadata AS "chunkMetadata",
+
+            d.metadata AS "documentMetadata",
+
+            d.metadata AS data,
+
+            1.0::float AS "semanticScore",
+
+            1.0::float AS "keywordScore",
+
+            1.0::float AS "hybridScore"
+
+          FROM ai_document_chunks c
+
+          INNER JOIN ai_documents d
+            ON d.id = c.document_id
+
+          WHERE
+            d.source_type = 'ROLE'
+
+            ${tenantCondition}
+
+            AND d.source_id IN (
+              ${Prisma.join(
+                roleIds.map((id) => Prisma.sql`${id}::uuid`),
+                ', ',
+              )}
+            )
+
+          ORDER BY
+            d.source_id,
+
+            c.chunk_index
+
+          LIMIT ${safeLimit}
+        `,
+      );
+
+      /*
+       * Final defensive filtering.
+       *
+       * The live database permission remains authoritative.
+       *
+       * Even if the AI document contains stale metadata, it cannot
+       * introduce a role that is not present in liveResourcePermissions.
+       */
+
+      const liveRoleIds = new Set(roleIds);
+
+      return results.filter((result) => {
+        if (result.sourceType !== 'ROLE') {
+          return false;
+        }
+
+        if (!liveRoleIds.has(result.sourceId)) {
+          return false;
+        }
+
+        return liveResourcePermissions.some(
+          (resourcePermission) =>
+            resourcePermission.roleId === result.sourceId &&
+            resourcePermission.permission.slug === intent.permission &&
+            resourcePermission.tenantId ===
+              this.getDocumentTenantId(result.documentMetadata),
+        );
+      });
+    } catch (error) {
+      console.error('AI RESOURCE AUTHORIZATION SEARCH ERROR:', error);
+
+      throw new InternalServerErrorException(
+        'AI resource authorization search failed',
+      );
+    }
+  }
+
+  /* ========================================================================= */
+  /* STANDARD AUTHORIZATION SEARCH                                             */
+  /* ========================================================================= */
+
+  private async searchAuthorization(
+    requestingUserId: string,
+    permission: string,
+    normalizedQuery: string,
+    tenantId: string | undefined,
+    isSuperAdmin: boolean,
+    safeLimit: number,
+  ): Promise<AiSearchResult[]> {
+    /* ----------------------------------------------------------------------- */
+    /* EXPLICIT TENANT                                                         */
+    /* ----------------------------------------------------------------------- */
+
+    if (tenantId && !isSuperAdmin) {
+      const allowed = await this.authorizationService.canAccessTenant(
+        requestingUserId,
+        tenantId,
+        permission,
+      );
+
+      if (!allowed) {
+        throw new ForbiddenException(
+          'You do not have permission to search this tenant',
+        );
+      }
+    }
+
+    /* ----------------------------------------------------------------------- */
+    /* GLOBAL SEARCH                                                            */
+    /* ----------------------------------------------------------------------- */
+
+    let authorizedTenantIds: string[] | null = null;
+
+    if (!isSuperAdmin && !tenantId) {
+      authorizedTenantIds = await this.getAuthorizedTenantIds(
+        requestingUserId,
+        permission,
+      );
+
+      if (authorizedTenantIds.length === 0) {
+        return [];
+      }
+    }
+
+    return this.executeSearch({
+      normalizedQuery,
+
+      tenantId,
+
+      authorizedTenantIds,
+
+      authorizationPermission: permission,
+
+      safeLimit,
+    });
+  }
+
+  /* ========================================================================= */
+  /* GENERAL SEARCH                                                            */
+  /* ========================================================================= */
+
+  private async searchGeneral(
+    requestingUserId: string,
+    normalizedQuery: string,
+    tenantId: string | undefined,
+    isSuperAdmin: boolean,
+    safeLimit: number,
+  ): Promise<AiSearchResult[]> {
+    /* ----------------------------------------------------------------------- */
+    /* SUPER ADMIN                                                             */
+    /* ----------------------------------------------------------------------- */
+
+    if (isSuperAdmin) {
+      return this.executeSearch({
+        normalizedQuery,
+
+        tenantId,
+
+        authorizedTenantIds: null,
+
+        authorizationPermission: null,
+
+        safeLimit,
+      });
+    }
+
+    /* ----------------------------------------------------------------------- */
+    /* EXPLICIT TENANT                                                         */
+    /* ----------------------------------------------------------------------- */
+
+    if (tenantId) {
+      const allowed = await this.authorizationService.canAccessTenant(
         requestingUserId,
         tenantId,
         'tenant.read',
       );
 
-      if (!canAccessTenant) {
-        throw new ForbiddenException('You do not have access to this tenant');
+      if (!allowed) {
+        throw new ForbiddenException(
+          'You do not have permission to search this tenant',
+        );
       }
+
+      return this.executeSearch({
+        normalizedQuery,
+
+        tenantId,
+
+        authorizedTenantIds: null,
+
+        authorizationPermission: null,
+
+        safeLimit,
+      });
     }
 
-    // =========================================================================
-    // AUTHORIZATION INTENT
-    // =========================================================================
-    //
-    // Examples:
-    //
-    // "Who can add members to a tenant?"
-    //        ↓
-    // tenant.member.add
-    //
-    // "Who can remove members?"
-    //        ↓
-    // tenant.member.remove
-    //
-    // "Who can view tenant members?"
-    //        ↓
-    // tenant.member.read
-    //
-    // If an authorization permission is detected, PostgreSQL filters the
-    // candidate documents to roles that actually contain that permission.
-    //
-    // This is important because semantic similarity is NOT authorization.
-    // =========================================================================
+    /* ----------------------------------------------------------------------- */
+    /* GLOBAL USER SEARCH                                                       */
+    /* ----------------------------------------------------------------------- */
 
-    const authorizationPermission =
-      this.detectAuthorizationPermission(normalizedQuery);
+    const authorizedTenantIds = await this.getAuthorizedTenantIds(
+      requestingUserId,
+      'tenant.read',
+    );
 
-    // =========================================================================
-    // EMBEDDING
-    // =========================================================================
+    if (authorizedTenantIds.length === 0) {
+      return [];
+    }
+
+    return this.executeSearch({
+      normalizedQuery,
+
+      tenantId: undefined,
+
+      authorizedTenantIds,
+
+      authorizationPermission: null,
+
+      safeLimit,
+    });
+  }
+
+  /* ========================================================================= */
+  /* EXECUTE SEARCH                                                            */
+  /* ========================================================================= */
+
+  private async executeSearch({
+    normalizedQuery,
+    tenantId,
+    authorizedTenantIds,
+    authorizationPermission,
+    safeLimit,
+  }: {
+    normalizedQuery: string;
+    tenantId?: string;
+    authorizedTenantIds: string[] | null;
+    authorizationPermission: string | null;
+    safeLimit: number;
+  }): Promise<AiSearchResult[]> {
+    /* ----------------------------------------------------------------------- */
+    /* EMBEDDING                                                               */
+    /* ----------------------------------------------------------------------- */
 
     let embedding: number[];
 
@@ -136,50 +599,47 @@ export class AiSearchService {
 
     const vector = `[${embedding.join(',')}]`;
 
-    // =========================================================================
-    // TENANT FILTER
-    // =========================================================================
+    /* ----------------------------------------------------------------------- */
+    /* TENANT FILTER                                                           */
+    /* ----------------------------------------------------------------------- */
 
-    const tenantCondition = tenantId
-      ? Prisma.sql`
-          AND d.tenant_id = ${tenantId}::uuid
-        `
-      : Prisma.empty;
+    let tenantCondition = Prisma.empty;
 
-    // =========================================================================
-    // AUTHORIZATION FILTER
-    // =========================================================================
-    //
-    // For authorization questions:
-    //
-    //   "Who can add members?"
-    //
-    // only ROLE documents containing:
-    //
-    //   tenant.member.add
-    //
-    // are eligible.
-    //
-    // This prevents semantically similar but unauthorized roles from being
-    // returned.
-    // =========================================================================
+    if (tenantId) {
+      tenantCondition = Prisma.sql`
+        AND d.tenant_id = ${tenantId}::uuid
+      `;
+    } else if (authorizedTenantIds?.length) {
+      tenantCondition = Prisma.sql`
+        AND d.tenant_id IN (
+          ${Prisma.join(
+            authorizedTenantIds.map((id) => Prisma.sql`${id}::uuid`),
+            ', ',
+          )}
+        )
+      `;
+    }
 
-    const authorizationCondition = authorizationPermission
-      ? Prisma.sql`
-          AND d.source_type = 'ROLE'
-          AND d.metadata->'permissions' ? ${authorizationPermission}
-        `
-      : Prisma.empty;
+    /* ----------------------------------------------------------------------- */
+    /* AUTHORIZATION FILTER                                                    */
+    /* ----------------------------------------------------------------------- */
 
-    // =========================================================================
-    // CANDIDATE LIMIT
-    // =========================================================================
+    let authorizationCondition = Prisma.empty;
+
+    if (authorizationPermission) {
+      authorizationCondition = Prisma.sql`
+        AND d.source_type = 'ROLE'
+
+        AND d.metadata->'permissions'
+            ? ${authorizationPermission}
+      `;
+    }
 
     const candidateLimit = Math.min(Math.max(safeLimit * 5, 20), 100);
 
-    // =========================================================================
-    // SEARCH
-    // =========================================================================
+    /* ----------------------------------------------------------------------- */
+    /* DATABASE SEARCH                                                         */
+    /* ----------------------------------------------------------------------- */
 
     try {
       const results = await this.prisma.$queryRaw<AiSearchResult[]>(
@@ -375,6 +835,22 @@ export class AiSearchService {
         `,
       );
 
+      /* --------------------------------------------------------------------- */
+      /* DEFENSIVE AUTHORIZATION CHECK                                        */
+      /* --------------------------------------------------------------------- */
+
+      if (authorizationPermission) {
+        return results.filter((result) => {
+          if (result.sourceType !== 'ROLE') {
+            return false;
+          }
+
+          const metadata = this.getRoleMetadata(result.documentMetadata);
+
+          return metadata.permissions.includes(authorizationPermission);
+        });
+      }
+
       return results;
     } catch (error) {
       console.error('AI SEARCH ERROR:', error);
@@ -383,327 +859,501 @@ export class AiSearchService {
     }
   }
 
-  // ==========================================================================
-  // AUTHORIZATION INTENT DETECTION
-  // ==========================================================================
+  /* ========================================================================= */
+  /* SEARCH INTENT                                                             */
+  /* ========================================================================= */
 
-  private detectAuthorizationPermission(
-    query: string,
-  ): AuthorizationPermission | null {
+  private detectSearchIntent(query: string): SearchIntent {
     const normalized = this.normalizeQuery(query);
 
-    // =========================================================================
-    // TENANT MEMBER REMOVE
-    // =========================================================================
-    //
-    // DELETE API operation maps to:
-    //
-    // tenant.member.remove
-    // =========================================================================
-
-    if (
-      this.matchesAny(normalized, [
-        // delete
-        'delete tenant member',
-        'delete tenant members',
-        'delete a tenant member',
-        'delete the tenant member',
-
-        'delete member from tenant',
-        'delete members from tenant',
-        'delete a member from tenant',
-        'delete the member from tenant',
-
-        'delete member from a tenant',
-        'delete members from a tenant',
-        'delete a member from a tenant',
-        'delete the member from a tenant',
-
-        'delete member from the tenant',
-        'delete members from the tenant',
-        'delete a member from the tenant',
-        'delete the member from the tenant',
-
-        // remove
-        'remove tenant member',
-        'remove tenant members',
-        'remove a tenant member',
-        'remove the tenant member',
-
-        'remove member from tenant',
-        'remove members from tenant',
-        'remove a member from tenant',
-        'remove the member from tenant',
-
-        'remove member from a tenant',
-        'remove members from a tenant',
-        'remove a member from a tenant',
-        'remove the member from a tenant',
-
-        'remove member from the tenant',
-        'remove members from the tenant',
-        'remove a member from the tenant',
-        'remove the member from the tenant',
-
-        // who can
-        'who can delete tenant member',
-        'who can delete tenant members',
-        'who can delete member from tenant',
-        'who can delete members from tenant',
-        'who can delete members from a tenant',
-        'who can delete members from the tenant',
-
-        'who can remove tenant member',
-        'who can remove tenant members',
-        'who can remove member from tenant',
-        'who can remove members from tenant',
-        'who can remove members from a tenant',
-        'who can remove members from the tenant',
-      ])
-    ) {
-      return 'tenant.member.remove';
+    if (!this.isAuthorizationQuestion(normalized)) {
+      return {
+        type: 'GENERAL',
+      };
     }
 
-    // =========================================================================
-    // TENANT MEMBER ADD
-    // =========================================================================
-    //
-    // IMPORTANT:
-    //
-    // We explicitly support:
-    //
-    // "add members to a tenant"
-    //
-    // which was missing from your previous implementation.
-    // =========================================================================
+    /* ----------------------------------------------------------------------- */
+    /* RESOURCE AUTHORIZATION FIRST                                            */
+    /* ----------------------------------------------------------------------- */
 
-    if (
-      this.matchesAny(normalized, [
-        // add tenant member
-        'add tenant member',
-        'add tenant members',
-        'add a tenant member',
-        'add the tenant member',
+    const resourceAuthorization = this.resolveResourceAuthorization(normalized);
 
-        // add member to tenant
-        'add member to tenant',
-        'add members to tenant',
-        'add a member to tenant',
-        'add the member to tenant',
+    if (resourceAuthorization) {
+      return {
+        type: 'RESOURCE_AUTHORIZATION',
 
-        // add member to a tenant
-        'add member to a tenant',
-        'add members to a tenant',
-        'add a member to a tenant',
-        'add the member to a tenant',
-
-        // add member to the tenant
-        'add member to the tenant',
-        'add members to the tenant',
-        'add a member to the tenant',
-        'add the member to the tenant',
-
-        // create
-        'create tenant member',
-        'create tenant members',
-
-        'create member in tenant',
-        'create members in tenant',
-
-        'create member in a tenant',
-        'create members in a tenant',
-
-        'create member in the tenant',
-        'create members in the tenant',
-
-        // invite
-        'invite tenant member',
-        'invite tenant members',
-
-        'invite member to tenant',
-        'invite members to tenant',
-
-        'invite a member to tenant',
-        'invite members to a tenant',
-
-        'invite member to a tenant',
-        'invite members to a tenant',
-
-        'invite member to the tenant',
-        'invite members to the tenant',
-
-        // who can
-        'who can add tenant member',
-        'who can add tenant members',
-
-        'who can add member to tenant',
-        'who can add members to tenant',
-
-        'who can add a member to tenant',
-        'who can add members to a tenant',
-
-        'who can add member to a tenant',
-        'who can add members to a tenant',
-
-        'who can add member to the tenant',
-        'who can add members to the tenant',
-
-        'who can create tenant member',
-        'who can create tenant members',
-
-        'who can invite tenant member',
-        'who can invite tenant members',
-
-        'who can invite members to tenant',
-        'who can invite members to a tenant',
-        'who can invite members to the tenant',
-      ])
-    ) {
-      return 'tenant.member.add';
+        ...resourceAuthorization,
+      };
     }
 
-    // =========================================================================
-    // TENANT MEMBER READ
-    // =========================================================================
+    /* ----------------------------------------------------------------------- */
+    /* STANDARD AUTHORIZATION                                                  */
+    /* ----------------------------------------------------------------------- */
 
-    if (
-      this.matchesAny(normalized, [
-        'read tenant member',
-        'read tenant members',
-        'read a tenant member',
-        'read the tenant member',
+    const permission = this.resolvePermission(normalized);
 
-        'read member from tenant',
-        'read members from tenant',
-        'read members in tenant',
+    if (!permission) {
+      return {
+        type: 'AUTHORIZATION',
 
-        'read member from a tenant',
-        'read members from a tenant',
-        'read members in a tenant',
-
-        'read member from the tenant',
-        'read members from the tenant',
-        'read members in the tenant',
-
-        'view tenant member',
-        'view tenant members',
-        'view a tenant member',
-        'view the tenant member',
-
-        'view members in tenant',
-        'view members in a tenant',
-        'view members in the tenant',
-
-        'see tenant member',
-        'see tenant members',
-        'see a tenant member',
-        'see the tenant member',
-
-        'see members in tenant',
-        'see members in a tenant',
-        'see members in the tenant',
-
-        'list tenant members',
-        'list the tenant members',
-
-        'list members in tenant',
-        'list members in a tenant',
-        'list members in the tenant',
-
-        'who can read tenant member',
-        'who can read tenant members',
-
-        'who can view tenant member',
-        'who can view tenant members',
-
-        'who can see tenant members',
-        'who can list tenant members',
-      ])
-    ) {
-      return 'tenant.member.read';
+        permission: '__UNRESOLVED__',
+      };
     }
 
-    // =========================================================================
-    // TENANT UPDATE
-    // =========================================================================
+    return {
+      type: 'AUTHORIZATION',
 
-    if (
-      this.matchesAny(normalized, [
-        'update tenant',
-        'update the tenant',
-        'update a tenant',
+      permission,
+    };
+  }
 
-        'edit tenant',
-        'edit the tenant',
-        'edit a tenant',
+  /* ========================================================================= */
+  /* AUTHORIZATION QUESTION DETECTION                                          */
+  /* ========================================================================= */
 
-        'change tenant',
-        'change the tenant',
-        'change a tenant',
+  private isAuthorizationQuestion(query: string): boolean {
+    return (
+      /\bwho\s+(can|may|is\s+allowed\s+to|has\s+permission\s+to)\b/.test(
+        query,
+      ) ||
+      /\bwhich\s+(role|roles|user|users)\s+(can|may)\b/.test(query) ||
+      /\bwhat\s+(role|roles)\s+(can|may)\b/.test(query) ||
+      /\bwho\s+is\s+allowed\b/.test(query) ||
+      /\bwho\s+has\s+permission\b/.test(query)
+    );
+  }
 
-        'modify tenant',
-        'modify the tenant',
-        'modify a tenant',
+  /* ========================================================================= */
+  /* RESOURCE AUTHORIZATION RESOLUTION                                         */
+  /* ========================================================================= */
 
-        'who can update tenant',
-        'who can update the tenant',
-        'who can update a tenant',
+  private resolveResourceAuthorization(query: string): {
+    permission: string;
+    resourceType: string;
+    resourceId: string;
+  } | null {
+    const resourceType = this.resolveResourceType(query);
 
-        'who can edit tenant',
-        'who can edit the tenant',
-        'who can edit a tenant',
-
-        'who can modify tenant',
-        'who can modify the tenant',
-        'who can modify a tenant',
-      ])
-    ) {
-      return 'tenant.update';
+    if (!resourceType) {
+      return null;
     }
 
-    // =========================================================================
-    // TENANT READ
-    // =========================================================================
+    const resourceId = this.extractResourceId(query, resourceType);
 
-    if (
-      this.matchesAny(normalized, [
-        'read tenant',
-        'read the tenant',
-        'read a tenant',
+    if (!resourceId) {
+      return null;
+    }
 
-        'view tenant',
-        'view the tenant',
-        'view a tenant',
+    const action = this.resolveAction(query);
 
-        'see tenant',
-        'see the tenant',
-        'see a tenant',
+    if (!action) {
+      return null;
+    }
 
-        'tenant details',
-        'tenant information',
+    return {
+      permission: `${this.normalizeResourceName(resourceType)}.${action}`,
 
-        'who can read tenant',
-        'who can read the tenant',
-        'who can read a tenant',
+      resourceType,
 
-        'who can view tenant',
-        'who can view the tenant',
-        'who can view a tenant',
+      resourceId,
+    };
+  }
 
-        'who can see tenant',
-        'who can see the tenant',
-        'who can see a tenant',
-      ])
-    ) {
-      return 'tenant.read';
+  /* ========================================================================= */
+  /* RESOURCE TYPE                                                             */
+  /* ========================================================================= */
+
+  private resolveResourceType(query: string): string | null {
+    if (this.containsAny(query, ['document', 'documents'])) {
+      return 'DOCUMENT';
+    }
+
+    if (this.containsAny(query, ['file', 'files'])) {
+      return 'FILE';
+    }
+
+    if (this.containsAny(query, ['project', 'projects'])) {
+      return 'PROJECT';
+    }
+
+    if (this.containsAny(query, ['resource', 'resources'])) {
+      return 'RESOURCE';
     }
 
     return null;
   }
 
-  // ==========================================================================
-  // NORMALIZE QUERY
-  // ==========================================================================
+  /* ========================================================================= */
+  /* RESOURCE NAME                                                             */
+  /* ========================================================================= */
+
+  private normalizeResourceName(resourceType: string): string {
+    return resourceType.toLowerCase().replace(/[^a-z0-9]+/g, '');
+  }
+
+  /* ========================================================================= */
+  /* RESOURCE ID EXTRACTION                                                    */
+  /* ========================================================================= */
+
+  private extractResourceId(
+    query: string,
+    resourceType: string,
+  ): string | null {
+    /*
+     * We intentionally support explicit identifiers.
+     *
+     * Examples:
+     *
+     *   document abc123
+     *   document: abc123
+     *   document id abc123
+     *   document #abc123
+     */
+
+    const resourceWord = resourceType.toLowerCase();
+
+    const patterns = [
+      new RegExp(
+        `\\b${resourceWord}\\s+id\\s*[:#]?\\s*([a-zA-Z0-9_-]{2,})\\b`,
+        'i',
+      ),
+
+      new RegExp(
+        `\\b${resourceWord}\\s+identifier\\s*[:#]?\\s*([a-zA-Z0-9_-]{2,})\\b`,
+        'i',
+      ),
+
+      new RegExp(`\\b${resourceWord}\\s*[:#]\\s*([a-zA-Z0-9_-]{2,})\\b`, 'i'),
+
+      new RegExp(`\\b${resourceWord}\\s+([a-zA-Z0-9_-]{2,})\\b`, 'i'),
+    ];
+
+    const ignoredWords = new Set([
+      'can',
+      'may',
+      'the',
+      'who',
+      'which',
+      'what',
+      'this',
+      'that',
+      'please',
+      'edit',
+      'update',
+      'delete',
+      'remove',
+      'read',
+      'view',
+      'see',
+      'show',
+      'access',
+      'inspect',
+    ]);
+
+    for (const pattern of patterns) {
+      const match = query.match(pattern);
+
+      if (!match?.[1]) {
+        continue;
+      }
+
+      const value = match[1].trim();
+
+      if (ignoredWords.has(value.toLowerCase())) {
+        continue;
+      }
+
+      return value;
+    }
+
+    return null;
+  }
+
+  /* ========================================================================= */
+  /* PERMISSION RESOLUTION                                                     */
+  /* ========================================================================= */
+
+  private resolvePermission(query: string): string | null {
+    const resource = this.resolveResource(query);
+
+    if (!resource) {
+      return null;
+    }
+
+    const action = this.resolveAction(query);
+
+    if (!action) {
+      return null;
+    }
+
+    return `${resource}.${action}`;
+  }
+
+  /* ========================================================================= */
+  /* RESOURCE RESOLUTION                                                       */
+  /* ========================================================================= */
+
+  private resolveResource(query: string): string | null {
+    /*
+     * CHILD RESOURCES FIRST.
+     */
+
+    if (
+      this.containsAny(query, [
+        'tenant member',
+        'tenant members',
+        'member to tenant',
+        'members to tenant',
+        'member in tenant',
+        'members in tenant',
+        'member from tenant',
+        'members from tenant',
+        'member of tenant',
+        'members of tenant',
+      ])
+    ) {
+      return 'tenant.member';
+    }
+
+    if (this.containsAny(query, ['permission', 'permissions'])) {
+      return 'permission';
+    }
+
+    if (this.containsAny(query, ['role', 'roles'])) {
+      return 'role';
+    }
+
+    if (this.containsAny(query, ['user', 'users', 'account', 'accounts'])) {
+      return 'user';
+    }
+
+    if (
+      this.containsAny(query, [
+        'tenant',
+        'tenants',
+        'organization',
+        'organizations',
+      ])
+    ) {
+      return 'tenant';
+    }
+
+    return null;
+  }
+
+  /* ========================================================================= */
+  /* ACTION RESOLUTION                                                         */
+  /* ========================================================================= */
+
+  private resolveAction(query: string): string | null {
+    if (
+      this.containsAny(query, [
+        'delete',
+        'remove',
+        'deactivate',
+        'disable',
+        'revoke',
+      ])
+    ) {
+      return 'remove';
+    }
+
+    if (this.containsAny(query, ['update', 'edit', 'modify', 'change'])) {
+      return 'update';
+    }
+
+    if (
+      this.containsAny(query, [
+        'read',
+        'view',
+        'see',
+        'list',
+        'show',
+        'access',
+        'inspect',
+      ])
+    ) {
+      return 'read';
+    }
+
+    if (this.containsAny(query, ['add', 'create', 'invite', 'register'])) {
+      return 'add';
+    }
+
+    return null;
+  }
+
+  /* ========================================================================= */
+  /* AUTHORIZED TENANTS                                                        */
+  /* ========================================================================= */
+
+  private async getAuthorizedTenantIds(
+    requestingUserId: string,
+    permissionSlug: string,
+  ): Promise<string[]> {
+    const memberships = await this.prisma.tenantMember.findMany({
+      where: {
+        userId: requestingUserId,
+
+        isActive: true,
+
+        removedAt: null,
+
+        tenant: {
+          isActive: true,
+
+          isDeleted: false,
+        },
+
+        roles: {
+          some: {
+            isActive: true,
+
+            removedAt: null,
+
+            role: {
+              scope: 'TENANT',
+
+              isActive: true,
+
+              isDeleted: false,
+
+              permissions: {
+                some: {
+                  isActive: true,
+
+                  removedAt: null,
+
+                  permission: {
+                    slug: permissionSlug,
+
+                    isActive: true,
+
+                    isDeleted: false,
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+
+      select: {
+        tenantId: true,
+      },
+    });
+
+    return [...new Set(memberships.map((membership) => membership.tenantId))];
+  }
+
+  /* ========================================================================= */
+  /* ROLE METADATA                                                             */
+  /* ========================================================================= */
+
+  private getRoleMetadata(metadata: unknown): {
+    permissions: string[];
+
+    resourcePermissions: Array<{
+      permission: string;
+      resourceType: string;
+      resourceId: string;
+      metadata: unknown;
+    }>;
+  } {
+    if (!metadata || typeof metadata !== 'object') {
+      return {
+        permissions: [],
+
+        resourcePermissions: [],
+      };
+    }
+
+    const value = metadata as {
+      permissions?: unknown;
+
+      resourcePermissions?: unknown;
+    };
+
+    const permissions = Array.isArray(value.permissions)
+      ? value.permissions.filter(
+          (permission): permission is string => typeof permission === 'string',
+        )
+      : [];
+
+    const resourcePermissions = Array.isArray(value.resourcePermissions)
+      ? value.resourcePermissions
+          .filter(
+            (
+              permission,
+            ): permission is {
+              permission: string;
+              resourceType: string;
+              resourceId: string;
+              metadata?: unknown;
+            } =>
+              !!permission &&
+              typeof permission === 'object' &&
+              typeof (
+                permission as {
+                  permission?: unknown;
+                }
+              ).permission === 'string' &&
+              typeof (
+                permission as {
+                  resourceType?: unknown;
+                }
+              ).resourceType === 'string' &&
+              typeof (
+                permission as {
+                  resourceId?: unknown;
+                }
+              ).resourceId === 'string',
+          )
+          .map((permission) => ({
+            permission: permission.permission,
+
+            resourceType: permission.resourceType,
+
+            resourceId: permission.resourceId,
+
+            metadata: permission.metadata ?? null,
+          }))
+      : [];
+
+    return {
+      permissions,
+
+      resourcePermissions,
+    };
+  }
+
+  /* ========================================================================= */
+  /* DOCUMENT TENANT ID                                                        */
+  /* ========================================================================= */
+
+  private getDocumentTenantId(metadata: unknown): string | null {
+    if (!metadata || typeof metadata !== 'object') {
+      return null;
+    }
+
+    const value = metadata as {
+      tenantId?: unknown;
+    };
+
+    return typeof value.tenantId === 'string' ? value.tenantId : null;
+  }
+
+  /* ========================================================================= */
+  /* STRING HELPERS                                                            */
+  /* ========================================================================= */
+
+  private containsAny(query: string, values: string[]): boolean {
+    return values.some((value) => query.includes(value));
+  }
+
+  /* ========================================================================= */
+  /* NORMALIZE QUERY                                                           */
+  /* ========================================================================= */
 
   private normalizeQuery(query: string): string {
     return query
@@ -711,13 +1361,5 @@ export class AiSearchService {
       .replace(/[?!.,;:'"`]/g, '')
       .replace(/\s+/g, ' ')
       .trim();
-  }
-
-  // ==========================================================================
-  // MATCH HELPER
-  // ==========================================================================
-
-  private matchesAny(query: string, phrases: string[]): boolean {
-    return phrases.some((phrase) => query.includes(phrase));
   }
 }

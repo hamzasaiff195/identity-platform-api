@@ -1,7 +1,6 @@
 import { Injectable, Logger } from '@nestjs/common';
 
 import { PrismaService } from '../../prisma/prisma.service';
-
 import { DocumentIndexerService } from '../documents/document-indexer.service';
 
 @Injectable()
@@ -18,38 +17,69 @@ export class AiIndexingService {
   // ==========================================================================
 
   async indexTenant(tenantId: string) {
+    // ------------------------------------------------------------------------
+    // TENANT
+    // ------------------------------------------------------------------------
+
     const tenant = await this.prisma.tenant.findFirst({
       where: {
         id: tenantId,
         isActive: true,
         isDeleted: false,
       },
-
-      include: {
-        roles: {
-          where: {
-            isActive: true,
-            isDeleted: false,
-          },
-
-          include: {
-            permissions: {
-              where: {
-                isActive: true,
-              },
-
-              include: {
-                permission: true,
-              },
-            },
-          },
-        },
-      },
     });
 
     if (!tenant) {
       throw new Error('Tenant not found');
     }
+
+    // ------------------------------------------------------------------------
+    // ROLES
+    //
+    // Do NOT use tenant.roles.
+    //
+    // Role already contains tenantId, so query Role directly.
+    // ------------------------------------------------------------------------
+
+    const roles = await this.prisma.role.findMany({
+      where: {
+        tenantId: tenant.id,
+        scope: 'TENANT',
+        isActive: true,
+        isDeleted: false,
+      },
+
+      include: {
+        // Standard permissions
+        permissions: {
+          where: {
+            isActive: true,
+            removedAt: null,
+          },
+
+          include: {
+            permission: true,
+          },
+        },
+
+        // Resource-specific permissions
+        roleResourcePermissions: {
+          where: {
+            tenantId: tenant.id,
+            isActive: true,
+            removedAt: null,
+          },
+
+          include: {
+            permission: true,
+          },
+        },
+      },
+
+      orderBy: {
+        createdAt: 'asc',
+      },
+    });
 
     let indexed = 0;
 
@@ -110,14 +140,44 @@ ${tenant.timezone ?? 'No timezone available.'}
 
     indexed++;
 
-    // ----------------------------------------------------------
+    // =========================================================================
     // ROLE DOCUMENTS
-    // ----------------------------------------------------------
+    // =========================================================================
 
-    for (const role of tenant.roles) {
-      const permissions = role.permissions.map((rp) => rp.permission.slug);
+    for (const role of roles) {
+      // -----------------------------------------------------------------------
+      // STANDARD PERMISSIONS
+      // -----------------------------------------------------------------------
+
+      const permissions = role.permissions.map(
+        (rolePermission) => rolePermission.permission.slug,
+      );
+
+      // -----------------------------------------------------------------------
+      // RESOURCE-SPECIFIC PERMISSIONS
+      // -----------------------------------------------------------------------
+
+      const resourcePermissions = role.roleResourcePermissions.map(
+        (roleResourcePermission) => ({
+          permission: roleResourcePermission.permission.slug,
+          resourceType: roleResourcePermission.resourceType,
+          resourceId: roleResourcePermission.resourceId,
+          metadata: roleResourcePermission.metadata ?? null,
+        }),
+      );
+
+      // -----------------------------------------------------------------------
+      // HUMAN-READABLE CAPABILITIES
+      // -----------------------------------------------------------------------
 
       const capabilities = this.buildRoleCapabilities(permissions);
+
+      const resourceCapabilities =
+        this.buildResourceCapabilities(resourcePermissions);
+
+      // -----------------------------------------------------------------------
+      // ROLE DOCUMENT
+      // -----------------------------------------------------------------------
 
       const content = `
 Tenant: ${tenant.name}
@@ -132,21 +192,50 @@ Description:
 ${role.description ?? 'No description'}
 
 Capabilities:
-${capabilities.map((item) => `- ${item}`).join('\n')}
+${
+  capabilities.length > 0
+    ? capabilities.map((item) => `- ${item}`).join('\n')
+    : '- No standard permissions assigned'
+}
 
 Permissions:
-${permissions.length > 0 ? permissions.map((p) => `- ${p}`).join('\n') : '- No permissions assigned'}
+${
+  permissions.length > 0
+    ? permissions.map((permission) => `- ${permission}`).join('\n')
+    : '- No permissions assigned'
+}
+
+Resource-specific permissions:
+${
+  resourceCapabilities.length > 0
+    ? resourceCapabilities.map((item) => `- ${item}`).join('\n')
+    : '- No resource-specific permissions assigned'
+}
 
 Authorization information:
+
 This role determines what actions a user can perform within the tenant.
 
-Users with this role can perform the following actions:
-${capabilities.map((item) => `- ${item}`).join('\n')}
+Users with this role can perform the following standard actions:
+${
+  capabilities.length > 0
+    ? capabilities.map((item) => `- ${item}`).join('\n')
+    : '- No standard actions'
+}
+
+Users with this role can perform the following resource-specific actions:
+${
+  resourceCapabilities.length > 0
+    ? resourceCapabilities.map((item) => `- ${item}`).join('\n')
+    : '- No resource-specific actions'
+}
 `.trim();
 
       await this.documentIndexer.indexDocument({
         tenantId: tenant.id,
+
         sourceType: 'ROLE',
+
         sourceId: role.id,
 
         content,
@@ -155,11 +244,15 @@ ${capabilities.map((item) => `- ${item}`).join('\n')}
           type: 'ROLE',
 
           roleId: role.id,
+
           roleName: role.name,
+
           roleSlug: role.slug,
+
           roleScope: role.scope,
 
           tenantId: tenant.id,
+
           tenantName: tenant.name,
 
           description: role.description ?? 'No description',
@@ -167,6 +260,10 @@ ${capabilities.map((item) => `- ${item}`).join('\n')}
           permissions,
 
           capabilities,
+
+          resourcePermissions,
+
+          resourceCapabilities,
         },
       });
 
@@ -214,48 +311,96 @@ ${capabilities.map((item) => `- ${item}`).join('\n')}
   }
 
   // ==========================================================================
-  // ROLE CAPABILITIES
+  // STANDARD ROLE CAPABILITIES
   // ==========================================================================
 
   private buildRoleCapabilities(permissions: string[]): string[] {
     const capabilities: string[] = [];
 
-    if (permissions.includes('tenant.read')) {
-      capabilities.push(
+    const capabilityMap: Record<string, string[]> = {
+      'tenant.read': [
         'Read and view tenant information.',
         'Can read the tenant.',
         'Can view tenant details.',
-      );
-    }
+      ],
 
-    if (permissions.includes('tenant.update')) {
-      capabilities.push(
+      'tenant.update': [
         'Update tenant information and settings.',
         'Can update the tenant.',
-      );
-    }
+      ],
 
-    if (permissions.includes('tenant.member.add')) {
-      capabilities.push(
+      'tenant.member.add': [
         'Add users or members to the tenant.',
         'Can add members to the tenant.',
-      );
-    }
+      ],
 
-    if (permissions.includes('tenant.member.read')) {
-      capabilities.push(
+      'tenant.member.read': [
         'View and read tenant members.',
         'Can read tenant members.',
-      );
-    }
+      ],
 
-    if (permissions.includes('tenant.member.remove')) {
-      capabilities.push(
+      'tenant.member.remove': [
         'Remove users or members from the tenant.',
         'Can remove members from the tenant.',
-      );
+      ],
+
+      'tenant.role.create': [
+        'Create tenant roles.',
+        'Can create roles within the tenant.',
+      ],
+
+      'tenant.role.read': [
+        'View tenant roles.',
+        'Can read roles within the tenant.',
+      ],
+
+      'tenant.role.update': [
+        'Update tenant roles.',
+        'Can modify roles within the tenant.',
+      ],
+
+      'tenant.role.delete': [
+        'Delete tenant roles.',
+        'Can delete roles within the tenant.',
+      ],
+
+      'tenant.role.assign': [
+        'Assign tenant roles to members.',
+        'Can assign roles to tenant members.',
+      ],
+
+      'tenant.role.remove': [
+        'Remove tenant roles from members.',
+        'Can remove roles from tenant members.',
+      ],
+    };
+
+    for (const permission of permissions) {
+      const descriptions = capabilityMap[permission];
+
+      if (descriptions) {
+        capabilities.push(...descriptions);
+      }
     }
 
-    return capabilities;
+    return [...new Set(capabilities)];
+  }
+
+  // ==========================================================================
+  // RESOURCE-SCOPED CAPABILITIES
+  // ==========================================================================
+
+  private buildResourceCapabilities(
+    resourcePermissions: Array<{
+      permission: string;
+      resourceType: string;
+      resourceId: string;
+      metadata: unknown;
+    }>,
+  ): string[] {
+    return resourcePermissions.map(
+      ({ permission, resourceType, resourceId }) =>
+        `Can perform ${permission} on ${resourceType} resource ${resourceId}.`,
+    );
   }
 }
